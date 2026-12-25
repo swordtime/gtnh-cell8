@@ -1,0 +1,195 @@
+-- Offline simulation. No network or game access.
+local files,parts,seen,src = {},{},{},{}
+local scans,writes,fault,suppress=0,0,0,0
+local mode,kind,confirm="clear","item",""
+local output,log=print,{}
+print=function(s) log[#log+1]=s end
+os.sleep=function()end
+io.read=function()return confirm end
+io.open=function(path,mode)
+  if mode=="wb" then files[path]="" end
+  if not files[path] then return nil,"bad file" end
+  local pos=1
+  return {
+    write=function(self,...) files[path]=files[path]..table.concat({...}) return self end,
+    read=function()
+      if pos>#files[path] then return end
+      local j=files[path]:find("\n",pos,true) or #files[path]+1
+      local line=files[path]:sub(pos,j-1)
+      pos=j+1
+      return line
+    end,
+    flush=function()return true end,close=function()return true end}
+end
+package.loaded.filesystem={
+ exists=function(p)return files[p]~=nil end,
+ makeDirectory=function(p)files[p]=true return true end,
+ rename=function(a,b)assert(files[a] and not files[b])files[b],files[a]=files[a],nil return true end}
+local me={address="63e60aae-cf7d-49f4-be9e-143e88fc2325",allItems=function()
+ scans=scans+1 local i=0 return function()i=i+1 return src[i]end
+end,getFluidsInNetwork=function()return src end}
+local w={address="w012345678",getCopyMode=function()return mode end,
+ getCellType=function()return kind end,hasCell=function()return kind~=nil end,
+ getOreFilter=function()return "" end,getRestriction=function()return 0,0 end,
+ getPartition=function()return parts end,
+ setPartition=function(i,s)
+   if i==fault then error("power off")end
+   assert(not parts[i] and s.size==1 and i<=63)
+   if kind=="fluid" then assert(s.amount==1)end
+   writes=writes+1
+   if i~=suppress then parts[i]=s end
+   return true
+ end}
+w.clearPartitions=function() parts={} return true end
+local devices={m="me_interface",w="me_cellworkbench"}
+package.loaded.component={list=function()return next,devices,nil end,type=function(a)return devices[a]end,
+ methods=function(a)return a=="w" and {setPartition=false} or {allItems=false,getFluidsInNetwork=false} end,
+ proxy=function(a)return a=="w" and w or me end}
+local function run(...)
+  log={}
+  assert(load(program,"cell8"))(...)
+  local out=table.concat(log,"\n")
+  return out
+end
+local function expect(s,...)
+ local out=run(...)
+ assert(out:find(s,1,true),out)
+end
+local function ok(...)
+ local out=run(...)
+ assert(not out:find("停止",1,true),out)
+end
+local path="/home/cell8-item/plan.tsv"
+ok("check")
+devices.x="me_interface" expect("只连接","scan") devices.x=nil
+for i=1,15000 do
+ src[i]={name="gregtech:meta",damage=i,size=5000000000+i,label="同名"}
+end
+src[#src+1]={name="gt:nbt",damage=5,size=8000000001,hasTag=true,tag="b\0\t\n\r\255"}
+src[#src+1]={name="gt:nbt",damage=5,size=8000000001,hasTag=true,tag="a\0"}
+src[#src+1]={name="gt:nbt",damage=5,size=8000000001,hasTag=true,tag="a\0"}
+src[#src+1]={name="bad",damage=0,size=9e9,hasTag=true}
+src[#src+1]={name="ghost",damage=0,size=0,isCraftable=true}
+ok("scan")
+assert(scans==1 and writes==0)
+local data=files[path]
+assert(data and data:find("504\t1\n",1,true))
+src={}
+expect("拒绝重扫","scan")
+files[path]=data:sub(1,-9)
+expect("校验失败","run")
+files[path]=data
+
+kind=nil expect("请放入","run")
+kind="fluid" expect("请放入","run")
+kind="item" mode="keep" expect("clear","run") mode="clear"
+parts={[63]={name="test:old",damage=7}}
+confirm="q" ok("run") confirm=""
+assert(writes==0 and parts[63])
+fault=33 expect("power off","run") fault=0
+assert(writes==32 and not files["/home/cell8-item/1.done"])
+suppress=40 expect("回读不符","run") suppress=0
+assert(not files["/home/cell8-item/1.done"])
+for g=1,8 do
+ if g<8 then expect("已完成的第","run") else ok("run") end
+ assert(files["/home/cell8-item/"..g..".done"])
+ ok("verify",tostring(g))
+ for j=1,63 do
+   local i=(g-1)*63+j
+   local s=assert(parts[j])
+   if i==1 then assert(s.tag=="a\0")elseif i==2 then assert(s.tag=="b\0\t\n\r\255")
+   else assert(s.damage==15003-i)end
+   local id=s.name..s.damage..(s.tag or "")
+   assert(not seen[id]) seen[id]=true
+ end
+ parts={}
+end
+local before=writes
+ok("run") assert(writes==before and scans==1 and files[path]==data)
+local c=package.loaded.component
+local stores={a={[2]={},[5]={}},b={[0]={}}}
+local cap=18
+local function remote(a)
+  return {address=a,getStorageSlotSize=function(s)assert(stores[a][s],"no matching part") return cap end,
+  getStorageOreFilter=function(s)return "" end,
+  getStorageConfiguration=function(s,i)assert(i>=1 and i<=63) return stores[a][s][i] end,
+  setStorageConfiguration=function(s,i,r)
+    if i==fault then error("MFU lost") end
+    assert(i>=1 and i<=63)
+    if r then assert(r.amount==1 and i<=25)end
+    if i~=suppress then stores[a][s][i]=r end
+    return true
+  end}
+end
+local hostA,hostB="86cd05a4-cf7d-49f4-be9e-143e88fc2325","dd38d495-7cf2-4e0a-98e3-d60f817ee84b"
+devices[hostA]="fluid_storagebus" devices[hostB]="fluid_storagebus" devices.c="me_storagebus"
+c.methods=function(a)return a=="m" and {allItems=false,getFluidsInNetwork=false} or {}end
+c.proxy=function(a)
+ if a=="w" then return w elseif a=="m" then return me elseif a=="c" then error("touched item bus") end
+ return remote(a==hostA and "a" or "b")
+end
+local names={"熔融铁","熔融铜","氧气","氮气","蒸汽","氢气","硫酸","蒸馏水","液态空气","氩气","氯气","甲烷","乙烯","重油","轻油","氦气","氨","苯","氟气","乙醇","盐酸","液氮","熔融锡","熔融铝","熔融铅"}
+local ids={"molten.iron","molten.copper","oxygen","nitrogen","steam","hydrogen","sulfuricacid","ic2distilledwater","liquidair","argon","chlorine","methane","ethylene","heavyoil","lightoil","helium","ammonia","benzene","fluorine","ethanol","hydrochloricacid","liquidnitrogen","molten.tin","molten.aluminium","molten.lead"}
+local function seed()
+ for i=1,53 do src[i]={name=ids[i] or "fluid"..i,label=names[i],amount=math.floor(9876543210000/i)}end
+ src[54]={name="tagged",hasTag=true,amount=999999999999}
+ src[55]=src[2]
+ for _,device in pairs(stores) do for _,p in pairs(device)do
+   for i=1,63 do p[i]={name="old"..i}end
+ end end
+end
+seed()
+ok("fluid","scan")
+src={}
+local function chooseBus(n)
+ local answers={tostring(n),"",""}
+ io.read=function()return table.remove(answers,1)end
+end
+chooseBus(1) expect("容量卡","fluid","run") assert(stores.a[2][1].name=="old1")
+cap=27 fault=13 chooseBus(1) expect("MFU lost","fluid","run")
+assert(not files["/home/cell8-tfft/1.done"])
+fault=0 chooseBus(2) expect("原总线","fluid","run")
+chooseBus(1) ok("fluid","run")
+chooseBus(1) expect("已分给","fluid","run")
+chooseBus(2) ok("fluid","run")
+suppress=60 chooseBus(3) expect("回读不符","fluid","run")
+suppress=0 chooseBus(3) ok("fluid","run")
+for g,p in ipairs{stores.a[2],stores.a[5],stores.b[0]}do
+ ok("fluid","verify",tostring(g),tostring(g))
+ for i=1,63 do
+   local k=(g-1)*25+i
+   if i<=25 and k<=53 then assert(p[i].name==(ids[k] or "fluid"..k)) else assert(p[i]==nil)end
+ end
+end
+output(_VERSION,"PASS item 504, resume, tagged NBT, TFFT 25+25+3, wrong bus, interrupted, hidden slots")
+package.loaded.unicode={wlen=span,wtrunc=trunc}
+package.loaded.term={setCursorBlink=function()end,clear=function()end,setCursor=function()end}
+local width,height,bg,fg
+c.gpu={getResolution=function()return width,height end,getScreen=function()return "screen" end,
+ getForeground=function()return 0xffffff end,getBackground=function()return 0 end,
+ setForeground=function(n) fg=n end,setBackground=function(n)bg=n end,
+ set=function(x,y,s)put(x,y,s,fg)end,fill=function(x,y,w,h)rect(x,y,w,h,bg)end}
+local queue
+package.loaded.event={pull=function()
+ local step=table.remove(queue,1)
+ if type(step)=="function" then step=step() end
+ local x,y=click(step)
+ return "touch","screen",x,y,0
+end}
+for _,size in ipairs{80,160}do
+ files={} src={} seed()
+ width,height=size,size==80 and 25 or 50
+ init(width,height)
+ queue={function() snap("start") return "TFFT 流体" end,"扫描 AE","选择目标",function()snap("devices")return "北面" end,
+ function()snap("tfft")return "写入第" end,function()snap("confirm")return "取消" end,
+ "写入第",function()assert(stores.a[2][1].name=="old1") return "确认替换" end,function()assert(stores.a[2][1].name=="molten.iron")return "选择目标" end,
+ "东面","写入第","确认替换","选择目标","下面","写入第","确认替换","核对","刷新","退出"}
+ ok()
+ assert(#queue==0 and files["/home/cell8-tfft/3.done"])
+ files={} src={} parts={[63]={name="old",damage=3}}
+ for i=1,504 do src[i]={name="gregtech:gt.metaitem.01",damage=i,label="示例材料 "..i,size=1234567890-i}end
+ queue={"扫描 AE",function()snap("item")return "写入第" end,"确认替换","退出"}
+ ok()
+ assert(#queue==0 and files["/home/cell8-item/1.done"] and parts[63].damage==63)
+end
+output(_VERSION,"PASS UI actions, confirmation, cancel, item and fluid, 80x25 + 160x50")
