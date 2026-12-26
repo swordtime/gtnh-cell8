@@ -1,4 +1,4 @@
-local VERSION="3.0.2" -- Cell8 | GTNH 2.9.2, OpenOS
+local VERSION="3.0.3" -- Cell8 | GTNH 2.9.2, OpenOS
 local component, fs = require("component"), require("filesystem")
 local args = {...}
 local kind, fluid, bus, slots, limit, root, plan, prefix
@@ -18,24 +18,63 @@ local cmd,group = args[1] or "gui",tonumber(args[2])
 local report=print
 local function say(fmt,...) report(string.format(fmt,...)) end
 local directions={[0]="下","上","北","南","西","东"}
-local function targets()
-  local list={}
+-- A bound MFU stores coordinates. Only the target device, if reachable,
+-- appears in component.list(). Item and fluid buses share method names.
+local function targets(verbose)
+  local list,hosts,other,items={},0,0,0
   for a,t in component.list() do
     if bus and t=="fluid_storagebus" then
-      local w=assert(component.proxy(a))
-      for side=0,5 do
-        local ok,n=pcall(w.getStorageSlotSize,side)
-        if ok and type(n)=="number" and n>0 then
-          list[#list+1]={a=a,side=side,id=a.."/"..side,
-            title=a:sub(1,8).."  "..directions[side].."面  "..n.." 格",cap=n}
+      hosts=hosts+1
+      local ok,w,err=pcall(component.proxy,a)
+      if not ok or not w or not w.getStorageSlotSize then
+        if verbose then say("%s  %s",a:sub(1,8),tostring(not ok and w or err or "无 getStorageSlotSize 方法")) end
+      else
+        local failures={}
+        for side=0,5 do
+          local good,n,reason=pcall(w.getStorageSlotSize,side)
+          if good and type(n)=="number" and n>0 then
+            list[#list+1]={a=a,side=side,id=a.."/"..side,
+              title=a:sub(1,8).."  "..directions[side].."面  "..n.." 格",cap=n}
+          elseif verbose then
+            local msg=tostring(reason or n or "无返回值"):gsub("^.-:%d+: ","")
+            failures[msg]=(failures[msg] or "")..directions[side]
+          end
         end
+        if verbose then
+          for msg,sides in pairs(failures) do
+            if sides=="下上北南西东" or not msg:find("no matching part",1,true) then
+              say("%s %s  %s",a:sub(1,8),sides,msg)
+            end
+          end
+        end
+      end
+    elseif bus and t=="me_storagebus" then
+      items=items+1
+      if verbose then say("%s  me_storagebus  物品总线，不写入",a:sub(1,8)) end
+    elseif bus then
+      local ok,m=pcall(component.methods,a)
+      if ok and m and (m.getStorageSlotSize~=nil or m.getStorageConfiguration~=nil) then
+        other=other+1
+        if verbose then say("%s  %s  复合组件，无法确认流体类型，不写入",a:sub(1,8),t) end
+      elseif verbose and (t=="fluid_interface" or (ok and m and m.getFluidsInNetwork~=nil)) then
+        say("%s  %s  库存接口，未提供存储总线方法",a:sub(1,8),t)
+      elseif verbose and (not ok or not m) then
+        say("%s  %s  无法读取组件方法",a:sub(1,8),t)
       end
     elseif not bus and t=="me_cellworkbench" then
       list[#list+1]={a=a,id=a,title="元件工作台  "..a:sub(1,8)}
     end
   end
   table.sort(list,function(a,b) return a.id<b.id end)
-  return list
+  local why
+  if bus and verbose then say("%d 个流体总线组件，%d 个可用面",hosts,#list) end
+  if bus and #list==0 then
+    if hosts>0 then why="已识别 "..hosts.." 个流体总线组件，但六面均未读到容量"
+    elseif other>0 then why="复合组件含总线方法，请让流体总线独占一格 ME 线缆"
+    elseif items>0 then why="只看到 me_storagebus，请核对是否为流体存储总线"
+    else why="OC 未列出 fluid_storagebus，请检查 MFU 绑定的线缆格、距离和供电" end
+  end
+  return list,why
 end
 local function source()
   local method=fluid and "getFluidsInNetwork" or "getItemsInNetwork"
@@ -50,10 +89,14 @@ local function source()
   return assert(component.proxy(assert(addr,"找不到 ME 库存来源，检查适配器")))
 end
 local function check()
-  local list=targets()
+  local list,why=targets(true)
   for i,d in ipairs(list) do say("%d  %s  %s",i,d.title,d.id) end
-  if #list==0 then say(bus and "没有流体存储总线，检查 MFU 绑定" or "没有元件工作台") end
-  say("ME  %s",source().address)
+  if #list==0 then say("%s",why or "没有元件工作台") end
+  if bus then
+    local ok,me=pcall(source)
+    if not ok then say("库存来源另查  %s",tostring(me)) return end
+    say("ME  %s",me.address)
+  else say("ME  %s",source().address) end
 end
 
 local function hex(s)
@@ -595,7 +638,8 @@ local function cli()
   end
   if cmd=="verify" then
     assert(b.groups[group],"请指定有效组号")
-    local list=targets()
+    local list,why=targets()
+    assert(#list>0,why or "没有目标设备")
     local d=list[tonumber(args[3]) or (#list==1 and 1 or 0)]
     assert(d,"请在组号后指定 check 显示的设备序号")
     verify(b,group,d)
@@ -605,10 +649,10 @@ local function cli()
   assert(cmd=="run","可用命令 update / version / check / audit (物品) / scan / list / run / verify")
   while b.next do
     local g=b.next
-    local list=targets()
+    local list,why=targets()
     local index=1
     if #list~=1 then
-      assert(#list>0,"没有目标设备")
+      assert(#list>0,why or "没有目标设备")
       for i,d in ipairs(list) do say("%d  %s",i,d.title) end
       print("输入目标序号，q 退出")
       index=tonumber(io.read())
@@ -684,13 +728,14 @@ local function gui()
     modal,d,b,list=nil,nil,nil,{}
     g,first,page=1,1,0
     status("正在查找设备...")
-    list=targets()
+    local why
+    list,why=targets()
     if #list==1 then d=list[1] end
     for _,v in ipairs(list) do if v.id==prev then d=v end end
     b=loadBatch()
     focus(b and (b.next or 1) or 1)
     if b and b.warning then status(b.warning,amber)
-    elseif #list==0 then status(bus and "未找到流体存储总线，请检查 MFU 后刷新" or "未找到元件工作台，请检查连接后刷新",amber)
+    elseif #list==0 then status(why or "未找到元件工作台，请检查连接后刷新",amber)
     elseif b and b.skip>0 then status("已跳过 "..b.skip.." 条无法还原的 NBT",amber)
     elseif fluid then status(b and "普通水不参与分组。名单已固定。" or "普通水不参与分组。扫描只读取 AE 库存。")
     else status(b and "名单已固定。换设备不会重新排名。" or
@@ -933,5 +978,5 @@ local function gui()
 end
 local success,reason=pcall(cmd=="gui" and gui or cli)
 if not success then print("停止 / "..tostring(reason)) end
--- END Cell8 3.0.2
+-- END Cell8 3.0.3
 

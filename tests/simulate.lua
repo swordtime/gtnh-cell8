@@ -284,6 +284,46 @@ c.proxy=function(a)
  if a=="w" then return w elseif a=="m" then return me elseif a=="c" then error("touched item bus") end
  return remote(a==hostA and "a" or "b")
 end
+do
+ local oldDevices,oldMethods,oldProxy=devices,c.methods,c.proxy
+ devices={m="fluid_interface",w="me_cellworkbench",x="computer",y="screen"}
+ local nothing=run("fluid","check")
+ assert(nothing:find("OC 未列出 fluid_storagebus",1,true) and nothing:find("fluid_interface",1,true),nothing)
+ devices.c="me_storagebus"
+ expect("me_storagebus","fluid","check")
+ devices.c=nil
+ c.methods=function(a)
+   local m=oldMethods(a)
+   if a=="m" then m.getStorageSlotSize=false end
+   return m
+ end
+ expect("复合组件","fluid","check")
+ c.methods=oldMethods
+ for i=1,4 do devices["bus"..i]="fluid_storagebus" end
+ local reads=0
+ c.proxy=function(a)
+   if not a:find("^bus") then return oldProxy(a) end
+   return {getStorageSlotSize=function(side)
+     reads=reads+1
+     if side==tonumber(a:sub(-1)) then return 27 end
+     error("no matching part")
+   end}
+ end
+ expect("4 个流体总线组件，4 个可用面","fluid","check")
+ assert(reads==24)
+ c.proxy=function(a)
+   if a=="bus2" then return nil,"disconnected" end
+   if a=="bus3" then return {} end
+   if a=="bus4" then return {getStorageSlotSize=function()return nil,"not ready" end} end
+   return {getStorageSlotSize=function()error("no matching part")end}
+ end
+ local failed=run("fluid","check")
+ for _,msg in ipairs{"disconnected","getStorageSlotSize","not ready","no matching part","4 个流体总线组件，0 个可用面"} do
+   assert(failed:find(msg,1,true),failed)
+ end
+ devices,c.methods,c.proxy=oldDevices,oldMethods,oldProxy
+ output(_VERSION,"PASS bus diagnostics: absent, composite, item-only, four buses, failed sides")
+end
 local names={"熔融铁","熔融铜","氧气","氮气","蒸汽","氢气","硫酸","蒸馏水","液态空气","氩气","氯气","甲烷","乙烯","重油","轻油","氦气","氨","苯","氟气","乙醇","盐酸","液氮","熔融锡","熔融铝","熔融铅"}
 local ids={"molten.iron","molten.copper","oxygen","nitrogen","steam","hydrogen","sulfuricacid","ic2distilledwater","liquidair","argon","chlorine","methane","ethylene","heavyoil","lightoil","helium","ammonia","benzene","fluorine","ethanol","hydrochloricacid","liquidnitrogen","molten.tin","molten.aluminium","molten.lead"}
 local function seed()
@@ -384,6 +424,15 @@ for _,size in ipairs{80,160}do
  width,height=size,size==80 and 25 or 50
  init(width,height)
  legacyWater(463)
+ local attached=devices
+ devices={m="fluid_interface",w="me_cellworkbench",x="computer"}
+ queue={function()
+   click("OC 未列出 fluid_storagebus") snap("nobus")
+   devices=attached
+   return "刷新"
+ end,function()click("选择目标  (3)") return "退出" end}
+ ok("fluid")
+ assert(#queue==0)
  queue={function()
    click("462 种") click("oxygen") click("saltwater") click("ic2distilledwater")
    snap("waterless") return "退出"
