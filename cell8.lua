@@ -1,4 +1,4 @@
-local VERSION="3.0.0" -- Cell8 | GTNH 2.9.2, OpenOS
+local VERSION="3.0.1" -- Cell8 | GTNH 2.9.2, OpenOS
 local component, fs = require("component"), require("filesystem")
 local args = {...}
 local kind, fluid, bus, slots, limit, root, plan, prefix
@@ -84,21 +84,24 @@ local function better(a,b)
   return a.tag < b.tag
 end
 
--- Same 24 untagged controls as aeprobe. Check against the whole response,
--- including rows outside the top 504. Stock amounts can change during a scan.
+-- Retain the actual ME identity. Only exact, reproducible stacks can be added.
+local function query(me,name,d)
+  local s,why=me.getItemInNetwork({name=name,damage=d,size=1})
+  if not s then assert(not why,why) return end
+  local id=name..":"..d
+  assert(s.name==name and tonumber(s.damage)==d and tonumber(s.size),
+    "单查字段异常 "..id)
+  if tonumber(s.size)<=0 then return end
+  local r=assert(identify(s),"单查 NBT 无法核实 "..id.."，未保存")
+  return s,key(r)
+end
 local function controls(me)
   assert(me.getItemInNetwork,"缺少单项查询接口，未保存")
   local checks={}
-  local function query(name,d)
-    local s,why=me.getItemInNetwork({name=name,damage=d,size=1})
-    if not s then assert(not why,why) return 0 end
-    assert(s.name==name and tonumber(s.damage)==d and tonumber(s.size),
-      "单查字段异常 "..name..":"..d)
-    return tonumber(s.size)
-  end
   local function add(name,d)
-    if query(name,d)>0 then
-      checks[key({name=name,damage=d,tag=""})]={name=name,d=d}
+    local s,k=query(me,name,d)
+    if s then
+      checks[#checks+1]={name=name,d=d,k=k,id=tonumber(s.id)}
     end
   end
   add("minecraft:iron_ingot",0)
@@ -106,38 +109,104 @@ local function controls(me)
     2021,2020,2057,2036,2089,2054,2086,2817,2822,2530,2523,2931} do
     add("gregtech:gt.metaitem.01",d)
   end
-  return checks,function()
-    for _,r in pairs(checks) do
-      if query(r.name,r.d)>0 then
-        error("全表漏项 "..r.name..":"..r.d.."，未保存，请重扫")
+  return checks
+end
+
+local function visitItems(all,offer)
+  assert(type(all)=="table","全表返回异常，未保存")
+  local maxIndex,count=0,0
+  for i,s in pairs(all) do
+    if type(i)=="number" then
+      assert(i>=1 and i%1==0 and type(s)=="table","库存全表不完整，未保存")
+      maxIndex=math.max(maxIndex,i)
+      count=count+1
+      if count%128==0 then os.sleep(0) end
+      offer(s)
+    end
+  end
+  assert(maxIndex==count and (all.n==nil or tonumber(all.n)==count),"库存全表不完整，未保存")
+end
+
+-- A listing can miss a whole family. Recover all its variants first, then
+-- repeat the exact lookup for each remaining gap. Never sum observations.
+local function recover(me,checks,present,offer)
+  local ids,known,missing,byId={},{},0,true
+  for _,r in ipairs(checks) do
+    if not present[r.k] then
+      missing=missing+1
+      if not r.id then byId=false
+      elseif not known[r.id] then
+        ids[#ids+1]=r.id
+        known[r.id]=true
       end
     end
   end
+  if missing==0 then return 0 end
+  say("抽查有 %d 项未匹配，正在补查",missing)
+  local group
+  if byId and me.getItemsInNetworkById then
+    local ok,result=pcall(me.getItemsInNetworkById,ids)
+    if ok then group=result end
+  end
+  if group then
+    visitItems(group,offer)
+    group=nil
+  end
+  -- If the filtered read still missed a control, retry the full list once.
+  -- This can recover other missing types outside the 24 controls as well.
+  for _,r in ipairs(checks) do
+    if not present[r.k] then
+      say("同类补查仍有缺项，正在复读全表")
+      visitItems(assert(me.getItemsInNetwork()),offer)
+      break
+    end
+  end
+  local direct=0
+  for _,r in ipairs(checks) do
+    if not present[r.k] then
+      local s,k=query(me,r.name,r.d)
+      if s then
+        assert(k==r.k,"单查 NBT 发生变化 "..r.name..":"..r.d.."，未保存")
+        offer(s)
+        direct=direct+1
+        say("单查补回 %s:%d  %.0f",r.name,r.d,tonumber(s.size))
+      end
+    end
+  end
+  return direct
 end
 
 -- AE returns totals per type. Repeated observations are not extra inventory.
 local function sample(me)
   local top, seen = {}, {}
   local count, skipped, repeats, positive = 0, 0, 0, 0
-  local pending,verifyMissing
+  local present,extra,direct={},0,0
+  local supplement=false
   local function offer(s)
-    count = count + 1
-    if count % 128 == 0 then os.sleep(0) end
-    if count % 1000 == 0 then say("已读 %d 条，保留 %d 种", count, #top) end
+    if not supplement then
+      count = count + 1
+      if count % 1000 == 0 then say("已读 %d 条，保留 %d 种", count, #top) end
+    end
     local n = tonumber(s.size or (fluid and s.amount))
     assert(n, "库存数量缺失，已中止。")
     if n <= 0 then return end
-    positive=positive+1
+    if not supplement then positive=positive+1 end
     local r = identify(s)
     if not r then
-      skipped = skipped + 1
-      if skipped <= 3 then say("跳过不可还原 NBT 的条目 %s", s.name) end
+      if not supplement then
+        skipped = skipped + 1
+        if skipped <= 3 then say("跳过不可还原 NBT 的条目 %s", s.name) end
+      end
       return
     end
     r.qty = n
-    if pending and r.tag=="" then pending[key(r)]=nil end
-    if #top == limit and not better(r, top[limit]) then return end
     local k = key(r)
+    if not fluid then
+      if supplement and present[k] then return end
+      if supplement then extra=extra+1 end
+      present[k]=true
+    end
+    if #top == limit and not better(r, top[limit]) then return end
     local old = seen[k]
     if old then
       repeats = repeats + 1
@@ -156,29 +225,23 @@ local function sample(me)
   end
   if fluid then
     local all = assert(me.getFluidsInNetwork())
-    for i,s in pairs(all) do if type(i) == "number" then offer(s) end end
+    for i,s in pairs(all) do if type(i) == "number" then
+      offer(s)
+      if count%128==0 then os.sleep(0) end
+    end end
   else
     say("正在单查铁锭和 23 种 GT 粉末")
-    pending,verifyMissing=controls(me)
+    local checks=controls(me)
     say("正在一次读取 ME 物品全表，请稍候")
-    local all=assert(me.getItemsInNetwork())
-    assert(type(all)=="table","全表返回异常，未保存")
-    local maxIndex=0
-    for i,s in pairs(all) do
-      if type(i)=="number" then
-        assert(i>=1 and i%1==0 and type(s)=="table","库存全表不完整，未保存")
-        maxIndex=math.max(maxIndex,i)
-        offer(s)
-      end
-    end
-    assert(maxIndex==count and (all.n==nil or tonumber(all.n)==count),"库存全表不完整，未保存")
-    all=nil
-    say("正在复核全表中缺失的样本")
-    verifyMissing()
+    visitItems(assert(me.getItemsInNetwork()),offer)
+    assert(#top>0,"全表没有可用正库存，未保存")
+    supplement=true
+    direct=recover(me,checks,present,offer)
+    if extra>0 then say("补回 %d 种，其中单查 %d 种。请核对排名。",extra,direct) end
   end
   say("扫描 %d 条，跳过 %d 条无法还原的 NBT，候选重复 %d 次。",count,skipped,repeats)
   assert(#top > 0, "没有可写的正库存，未保存。")
-  return top, skipped, count, positive
+  return top, skipped, count, positive, extra, direct
 end
 
 -- TSV with binary tags encoded as hex. Detect incomplete or edited files.
@@ -351,12 +414,13 @@ local function scan()
   assert(not fs.exists(root),"已有批次，拒绝重扫。请运行 "..prefix.."run")
   local me=source()
   say("正在读取 ME %s，请保持库存稳定",me.address:sub(1,8))
-  local rows,skipped,count,positive=sample(me)
+  local rows,skipped,count,positive,extra,direct=sample(me)
   save(rows,me.address,skipped)
   rows=nil
   os.sleep(0)
   local batch=loadBatch()
   batch.count,batch.positive=count,positive
+  batch.extra,batch.direct=extra,direct
   return batch
 end
 local function targetProxy(d,n)
@@ -472,8 +536,9 @@ local function cli()
   if cmd=="install" or cmd=="update" then return update(cmd=="install") end
   if cmd=="check" then return check() end
   if cmd=="audit" and not fluid then
-    local rows,skipped,count,positive=sample(source())
+    local rows,skipped,count,positive,extra,direct=sample(source())
     say("只读预览  全表 %d 条  正库存 %d 条  入选 %d 种  跳过 %d 条",count,positive,#rows,skipped)
+    say("补回 %d 种（单查 %d 种），请与 AE 终端核对",extra,direct)
     for i=1,math.min(10,#rows) do
       local r=rows[i]
       say("%2d  %14.0f  %s  %s:%d",i,r.qty,r.label,r.name,r.damage)
@@ -603,8 +668,13 @@ local function gui()
   local function startScan()
     b=scan()
     focus(1)
-    status(("全表 %d 条  正库存 %d 条  已保存 %d 种  跳过 NBT %d 条"):format(
-      b.count,b.positive,#b.rows,b.skip),b.skip>0 and amber or ok)
+    if b.extra>0 then
+      status(("已保存 %d 种  补回 %d（单查 %d） 跳过 %d  请核对排名"):format(
+        #b.rows,b.extra,b.direct,b.skip),amber)
+    else
+      status(("全表 %d 条  正库存 %d 条  已保存 %d 种  跳过 NBT %d 条"):format(
+        b.count,b.positive,#b.rows,b.skip),b.skip>0 and amber or ok)
+    end
   end
   local function preview()
     if not d then choose() return end
@@ -818,5 +888,5 @@ local function gui()
 end
 local success,reason=pcall(cmd=="gui" and gui or cli)
 if not success then print("停止 / "..tostring(reason)) end
--- END Cell8 3.0.0
+-- END Cell8 3.0.1
 

@@ -120,8 +120,80 @@ do
     end
   end
   for i=#src+1,5167 do src[i]={name="other",damage=i,size=i<=3167 and 3000000+i or 0}end
-  expect("全表漏项","scan")
-  assert(not files[path] and not files[itemDir] and writes==0)
+  local partial=src
+  local carbon=direct[gt][2010]
+  carbon.size=133700000
+  local added={name=gt,damage=2167,size=9900000000}
+  local bulk=me.getItemsInNetwork
+  local one=me.getItemInNetwork
+  local function queried(q)
+    local r=one(q)
+    if r then r.id=q.name==gt and 7618 or 265 end
+    return r
+  end
+  me.getItemInNetwork=queried
+  me.getItemsInNetworkById=function(ids)
+    assert(#ids==2 and ids[1]==265 and ids[2]==7618)
+    return {iron,apatite,added,added}
+  end
+  local recovered=run("scan")
+  assert(files[path],recovered)
+  assert(files[path]:find("2\t9900000000\t"..gt.."\t2167",1,true))
+  assert(files[path]:find("3\t3200000000\tminecraft:iron_ingot",1,true))
+  assert(files[path]:find("4\t"..(carbon.size+scans).."\t"..gt.."\t2010",1,true))
+  assert(select(2,files[path]:gsub("\t2167\t",""))==1)
+  assert(recovered:find("补回 9",1,true) and writes==0,recovered)
+  files[path],files[itemDir]=nil,nil
+  -- One item absent from both listings, but confirmed by two exact reads.
+  src={iron,apatite,phosphorus}
+  local allDirect=direct
+  direct={[iron.name]={[0]=iron},[gt]={[2530]=apatite,[2021]=phosphorus,[2010]=carbon}}
+  me.getItemsInNetworkById=function(ids)
+    assert(#ids==1 and ids[1]==7618)
+    return {apatite,phosphorus}
+  end
+  expect("补回 1","audit")
+  local missingRead=0
+  me.getItemInNetwork=function(q)
+    local r=queried(q)
+    if q.damage==2010 then
+      missingRead=missingRead+1
+      if missingRead==2 then return nil,"ME unavailable" end
+    end
+    return r
+  end
+  expect("ME unavailable","scan")
+  assert(not files[path] and not files[itemDir])
+  local reads=0
+  me.getItemInNetwork=function(q)
+    local r=queried(q)
+    if q.damage==2010 then
+      reads=reads+1
+      if reads==2 then r.damage=2011 end
+    end
+    return r
+  end
+  expect("单查字段异常","scan")
+  me.getItemInNetwork=function(q)
+    local r=queried(q)
+    if q.damage==2010 then r.hasTag=true end
+    return r
+  end
+  expect("NBT","scan")
+  me.getItemInNetwork=queried
+  me.getItemsInNetworkById=function()return {[2]=carbon}end
+  expect("不完整","scan")
+  me.getItemsInNetworkById=nil
+  me.getItemInNetwork=one
+  local tries=0
+  me.getItemsInNetwork=function()
+    tries=tries+1
+    if tries==1 then return src end
+    return {iron,apatite,phosphorus,carbon}
+  end
+  expect("补回 1","audit")
+  assert(tries==2 and not files[path] and not files[itemDir] and writes==0)
+  src,direct,me.getItemsInNetwork=partial,allDirect,bulk
   src[5168]=iron
   for _,d in ipairs(missing) do src[#src+1]=direct[gt][d] end
   expect("全表 5175 条  正库存 3175 条  入选 504 种","audit")
@@ -129,7 +201,7 @@ do
   direct={[iron.name]={[0]=iron},[gt]={[2530]=apatite,[2021]=phosphorus}}
   src={apatite,phosphorus}
   for i=3,800 do src[i]={name="extra",damage=i,size=i} end
-  expect("minecraft:iron_ingot","scan")
+  expect("补回 1","audit")
   assert(not files[path] and not files[itemDir] and writes==0)
   src={[1]=apatite,[3]=iron,n=3}
   expect("不完整","scan")
@@ -275,5 +347,18 @@ for _,size in ipairs{80,160}do
  queue={"扫描 AE",function()snap("item")return "写入第" end,"确认替换","退出"}
  ok()
  assert(#queue==0 and files[itemDir.."/1.done"] and parts[63].damage==63)
+ local previous=me.getItemInNetwork
+ local beforeScan=writes
+ files={}
+ me.getItemInNetwork=function(q)
+   if q.damage==2010 then
+     return {name=q.name,damage=2010.0,label="Carbon Dust",size=133700000,id=7618}
+   end
+ end
+ for i=1,504 do src[i].size=100000000-i end
+ queue={"扫描 AE",function()click("补回 1") click("Carbon Dust") snap("recovered")return "退出" end}
+ ok()
+ assert(#queue==0 and files[path] and not files[itemDir.."/1.done"] and writes==beforeScan)
+ me.getItemInNetwork=previous
 end
 output(_VERSION,"PASS UI actions, confirmation, cancel, item and fluid, 80x25 + 160x50")
