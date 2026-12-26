@@ -1,4 +1,4 @@
--- Cell8 v2 | GTNH 2.9.2, OpenOS | cell8 opens the touch UI.
+local VERSION="3.0.0" -- Cell8 | GTNH 2.9.2, OpenOS
 local component, fs = require("component"), require("filesystem")
 local args = {...}
 local kind, fluid, bus, slots, limit, root, plan, prefix
@@ -6,7 +6,7 @@ local function mode(name)
   kind = name
   bus,fluid = kind=="tfft",kind~="item"
   slots,limit = bus and 25 or 63,bus and math.huge or 504
-  root="/home/cell8-"..kind
+  root=fluid and "/home/cell8-"..kind or "/home/cell8full-item"
   plan=root.."/plan.tsv"
   prefix="cell8 "..(bus and "fluid " or fluid and "fluidcell " or "")
 end
@@ -38,7 +38,7 @@ local function targets()
   return list
 end
 local function source()
-  local method=fluid and "getFluidsInNetwork" or "allItems"
+  local method=fluid and "getFluidsInNetwork" or "getItemsInNetwork"
   local addr
   for a in component.list() do
     local m=component.methods(a)
@@ -84,10 +84,42 @@ local function better(a,b)
   return a.tag < b.tag
 end
 
+-- Same 24 untagged controls as aeprobe. Check against the whole response,
+-- including rows outside the top 504. Stock amounts can change during a scan.
+local function controls(me)
+  assert(me.getItemInNetwork,"缺少单项查询接口，未保存")
+  local checks={}
+  local function query(name,d)
+    local s,why=me.getItemInNetwork({name=name,damage=d,size=1})
+    if not s then assert(not why,why) return 0 end
+    assert(s.name==name and tonumber(s.damage)==d and tonumber(s.size),
+      "单查字段异常 "..name..":"..d)
+    return tonumber(s.size)
+  end
+  local function add(name,d)
+    if query(name,d)>0 then
+      checks[key({name=name,damage=d,tag=""})]={name=name,d=d}
+    end
+  end
+  add("minecraft:iron_ingot",0)
+  for _,d in ipairs{2022,2299,2019,2837,2834,2010,2836,2032,2035,2018,2823,
+    2021,2020,2057,2036,2089,2054,2086,2817,2822,2530,2523,2931} do
+    add("gregtech:gt.metaitem.01",d)
+  end
+  return checks,function()
+    for _,r in pairs(checks) do
+      if query(r.name,r.d)>0 then
+        error("全表漏项 "..r.name..":"..r.d.."，未保存，请重扫")
+      end
+    end
+  end
+end
+
 -- AE returns totals per type. Repeated observations are not extra inventory.
 local function sample(me)
   local top, seen = {}, {}
-  local count, skipped, repeats = 0, 0, 0
+  local count, skipped, repeats, positive = 0, 0, 0, 0
+  local pending,verifyMissing
   local function offer(s)
     count = count + 1
     if count % 128 == 0 then os.sleep(0) end
@@ -95,6 +127,7 @@ local function sample(me)
     local n = tonumber(s.size or (fluid and s.amount))
     assert(n, "库存数量缺失，已中止。")
     if n <= 0 then return end
+    positive=positive+1
     local r = identify(s)
     if not r then
       skipped = skipped + 1
@@ -102,6 +135,7 @@ local function sample(me)
       return
     end
     r.qty = n
+    if pending and r.tag=="" then pending[key(r)]=nil end
     if #top == limit and not better(r, top[limit]) then return end
     local k = key(r)
     local old = seen[k]
@@ -124,16 +158,27 @@ local function sample(me)
     local all = assert(me.getFluidsInNetwork())
     for i,s in pairs(all) do if type(i) == "number" then offer(s) end end
   else
-    local it = assert(me.allItems())
-    while true do
-      local s, reason = it()
-      if not s then assert(not reason, reason) break end
-      offer(s)
+    say("正在单查铁锭和 23 种 GT 粉末")
+    pending,verifyMissing=controls(me)
+    say("正在一次读取 ME 物品全表，请稍候")
+    local all=assert(me.getItemsInNetwork())
+    assert(type(all)=="table","全表返回异常，未保存")
+    local maxIndex=0
+    for i,s in pairs(all) do
+      if type(i)=="number" then
+        assert(i>=1 and i%1==0 and type(s)=="table","库存全表不完整，未保存")
+        maxIndex=math.max(maxIndex,i)
+        offer(s)
+      end
     end
+    assert(maxIndex==count and (all.n==nil or tonumber(all.n)==count),"库存全表不完整，未保存")
+    all=nil
+    say("正在复核全表中缺失的样本")
+    verifyMissing()
   end
   say("扫描 %d 条，跳过 %d 条无法还原的 NBT，候选重复 %d 次。",count,skipped,repeats)
   assert(#top > 0, "没有可写的正库存，未保存。")
-  return top, skipped
+  return top, skipped, count, positive
 end
 
 -- TSV with binary tags encoded as hex. Detect incomplete or edited files.
@@ -147,6 +192,79 @@ local function writeFile(path, fn)
   f:close()
   assert(ok, why)
 end
+
+-- Bootstrap runs from /tmp. Later updates use HTTPS directly and never
+-- execute the downloaded source during the replacement.
+local function update(bootstrap)
+  local target="/home/cell8.lua"
+  local function read(path)
+    local f=assert(io.open(path,"rb"))
+    local data,why=f:read("*a")
+    f:close()
+    return assert(data,why or "读取失败 "..path)
+  end
+  local function unused(base)
+    local p,i=base,0
+    while fs.exists(p) or fs.isLink(p) do
+      i=i+1
+      p=base.."."..i
+    end
+    return p
+  end
+  local data
+  if bootstrap then
+    data=read("/tmp/c8setup.lua")
+  else
+    say("正在检查 Cell8 更新，当前版本 %s",VERSION)
+    local url="https://raw.githubusercontent.com/swordtime/gtnh-cell8/main/cell8.lua"
+    local response=require("internet").request(url.."?t="..math.floor(require("computer").uptime()*1000))
+    local chunks,len={},0
+    for chunk in response do
+      len=len+#chunk
+      if len>512*1024 then response.close() error("下载内容过大，已停止") end
+      chunks[#chunks+1]=chunk
+    end
+    data=table.concat(chunks)
+  end
+  local function version(s)
+    return s:match('^local VERSION="(%d+%.%d+%.%d+)" %-%- Cell8 |')
+  end
+  local v=assert(version(data),"未取得有效的 Cell8 脚本，旧文件未改动")
+  assert(data:match("\n%-%- END Cell8 (%d+%.%d+%.%d+)%s*$")==v,"下载不完整，旧文件未改动")
+  assert(load(data,"=cell8","t",{}))
+  assert(not fs.isLink(target) and not fs.isDirectory(target),"安装目标必须是普通文件")
+  local old=fs.exists(target) and read(target) or nil
+  if old==data then say("已是最新版本 Cell8 %s",v) return end
+  local current=old and version(old)
+  if current then
+    local parts=v:gmatch("%d+")
+    for part in current:gmatch("%d+") do
+      local a,b=tonumber(part),tonumber(parts())
+      assert(a<=b,"已安装版本较新，已停止降级")
+      if a<b then break end
+    end
+  end
+  local tmp=unused(target..".new")
+  local backup=old and unused(target..".bak")
+  local ok,why=pcall(function()
+    writeFile(tmp,function(f) assert(f:write(data)) end)
+    assert(read(tmp)==data,"写入后回读不符")
+    if backup then assert(fs.rename(target,backup)) end
+    local moved,reason=fs.rename(tmp,target)
+    if not moved then error(reason or "安装失败") end
+  end)
+  if not ok then
+    if backup and fs.exists(backup) and not fs.exists(target) then
+      local restored=fs.rename(backup,target)
+      if not restored then say("请从 %s 恢复原脚本",backup) end
+    end
+    if fs.exists(tmp) then fs.remove(tmp) end
+    error(why)
+  end
+  if backup then say("已备份原脚本到 %s",backup) end
+  say("已安装 Cell8 %s。运行 /home/cell8 启动，名单和进度未改动。",v)
+end
+
 local function save(rows, addr, skipped)
   assert(not fs.exists(root), "已有批次目录，拒绝覆盖 " .. root)
   local temp = root .. ".tmp"
@@ -233,11 +351,13 @@ local function scan()
   assert(not fs.exists(root),"已有批次，拒绝重扫。请运行 "..prefix.."run")
   local me=source()
   say("正在读取 ME %s，请保持库存稳定",me.address:sub(1,8))
-  local rows,skipped=sample(me)
+  local rows,skipped,count,positive=sample(me)
   save(rows,me.address,skipped)
   rows=nil
   os.sleep(0)
-  return loadBatch()
+  local batch=loadBatch()
+  batch.count,batch.positive=count,positive
+  return batch
 end
 local function targetProxy(d,n)
   assert(d,bus and "请选择 MFU 对应的流体总线" or "请选择元件工作台")
@@ -348,7 +468,18 @@ local function writeGroup(b,g,d,old)
   for i,v in ipairs(b.groups) do if not v.done then b.next=i break end end
 end
 local function cli()
+  if cmd=="version" then return say("Cell8 %s",VERSION) end
+  if cmd=="install" or cmd=="update" then return update(cmd=="install") end
   if cmd=="check" then return check() end
+  if cmd=="audit" and not fluid then
+    local rows,skipped,count,positive=sample(source())
+    say("只读预览  全表 %d 条  正库存 %d 条  入选 %d 种  跳过 %d 条",count,positive,#rows,skipped)
+    for i=1,math.min(10,#rows) do
+      local r=rows[i]
+      say("%2d  %14.0f  %s  %s:%d",i,r.qty,r.label,r.name,r.damage)
+    end
+    return
+  end
   if cmd=="scan" then scan() return end
   local b=assert(loadBatch(),"请先运行 "..prefix.."scan")
   if cmd=="list" then
@@ -369,7 +500,7 @@ local function cli()
     say("第 %d 组完全一致",group)
     return
   end
-  assert(cmd=="run","可用命令 check / scan / list / run / verify")
+  assert(cmd=="run","可用命令 update / version / check / audit (物品) / scan / list / run / verify")
   while b.next do
     local g=b.next
     local list=targets()
@@ -458,7 +589,8 @@ local function gui()
     focus(b and (b.next or 1) or 1)
     if #list==0 then status(bus and "未找到流体存储总线，请检查 MFU 后刷新" or "未找到元件工作台，请检查连接后刷新",amber)
     elseif b and b.skip>0 then status("已跳过 "..b.skip.." 条无法还原的 NBT",amber)
-    else status(b and "名单已固定。换设备不会重新排名。" or "扫描只读取 AE 库存，写入前可预览名单。") end
+    else status(b and "名单已固定。换设备不会重新排名。" or
+      (fluid and "扫描只读取 AE 库存，写入前可预览名单。" or "物品全表扫描 · 独立名单，保留旧版进度。")) end
   end
   local function change(k)
     if k~=kind then mode(k) refresh(false) end
@@ -471,7 +603,8 @@ local function gui()
   local function startScan()
     b=scan()
     focus(1)
-    status("已保存 "..#b.rows.." 种，跳过 "..b.skip.." 条不可还原的 NBT",b.skip>0 and amber or ok)
+    status(("全表 %d 条  正库存 %d 条  已保存 %d 种  跳过 NBT %d 条"):format(
+      b.count,b.positive,#b.rows,b.skip),b.skip>0 and amber or ok)
   end
   local function preview()
     if not d then choose() return end
@@ -685,4 +818,5 @@ local function gui()
 end
 local success,reason=pcall(cmd=="gui" and gui or cli)
 if not success then print("停止 / "..tostring(reason)) end
+-- END Cell8 3.0.0
 

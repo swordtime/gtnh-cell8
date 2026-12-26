@@ -59,7 +59,91 @@ local function ok(...)
  local out=run(...)
  assert(not out:find("停止",1,true),out)
 end
-local path="/home/cell8-item/plan.tsv"
+local itemDir="/home/cell8full-item"
+local path=itemDir.."/plan.tsv"
+do
+  local c=package.loaded.component
+  local function methods()return {allItems=false,getItemsInNetwork=false,getItemInNetwork=false,getFluidsInNetwork=false}end
+  c.methods=function(id)return id~="w" and methods() or {}end
+  devices.m="fluid_interface"
+  local gt="gregtech:gt.metaitem.01"
+  local iron={name="minecraft:iron_ingot",damage=0,size=3200000000}
+  local apatite={name=gt,damage=2530,size=11000000000}
+  local phosphorus={name=gt,damage=2021,size=2400000000}
+  local direct={[iron.name]={[0]=iron},[gt]={[2530]=apatite,[2021]=phosphorus}}
+  local legacy="/home/cell8-item"
+  local calls=0
+  me.getItemInNetwork=function(q)
+    local r=(direct[q.name] or {})[q.damage]
+    if r then return {name=q.name,damage=q.damage,size=r.size+scans}end
+  end
+  me.getItemsInNetwork=function()
+    scans=scans+1
+    return src
+  end
+  me.allItems=function()
+    calls=calls+1
+    local i=0
+    return function()i=i+1 if i==1 then return apatite end end
+  end
+  src={apatite,iron,phosphorus,n=3}
+  ok("scan")
+  assert(calls==0 and scans==1,"old iterator called "..calls.." times, full reads "..scans)
+  files[path],files[itemDir],scans=nil,nil,0
+  files[legacy]=true
+  files[legacy.."/plan.tsv"]="old 304"
+  files[legacy.."/5.done"]="old progress"
+  local audit=run("audit")
+  assert(audit:find("11000000000",1,true) and audit:find("3200000000",1,true),audit)
+  assert(not files[path] and not files[itemDir] and writes==0 and scans==1)
+  scans=0
+  ok("scan")
+  assert(calls==0 and scans==1,"old iterator called "..calls.." times, full reads "..scans)
+  assert(files[path]:find("1\t11000000000\t"..gt.."\t2530",1,true))
+  assert(files[path]:find("2\t3200000000\tminecraft:iron_ingot",1,true))
+  assert(files[path]:find("3\t2400000000\t"..gt,1,true))
+  assert(files[legacy.."/plan.tsv"]=="old 304" and files[legacy.."/5.done"]=="old progress")
+  local saved=files[path]
+  ok("audit")
+  assert(files[path]==saved and writes==0)
+  files[path],files[itemDir]=nil,nil
+  -- Reproduce the observed counts with all 24 probes. Eight are absent in the
+  -- partial response, including one with a quantity well below the top 504.
+  local missing={2021,2089,2054,2836,2010,2822,2931}
+  local present={2022,2299,2019,2837,2834,2032,2035,2018,2823,2020,2057,2036,2086,2817,2523}
+  src={apatite}
+  for _,list in ipairs{present,missing} do
+    for _,d in ipairs(list) do
+      local r={name=gt,damage=d,size=d==2931 and 90000 or 2000000+d}
+      direct[gt][d]=r
+      if list==present then src[#src+1]=r end
+    end
+  end
+  for i=#src+1,5167 do src[i]={name="other",damage=i,size=i<=3167 and 3000000+i or 0}end
+  expect("全表漏项","scan")
+  assert(not files[path] and not files[itemDir] and writes==0)
+  src[5168]=iron
+  for _,d in ipairs(missing) do src[#src+1]=direct[gt][d] end
+  expect("全表 5175 条  正库存 3175 条  入选 504 种","audit")
+  assert(not files[path] and not files[itemDir] and writes==0)
+  direct={[iron.name]={[0]=iron},[gt]={[2530]=apatite,[2021]=phosphorus}}
+  src={apatite,phosphorus}
+  for i=3,800 do src[i]={name="extra",damage=i,size=i} end
+  expect("minecraft:iron_ingot","scan")
+  assert(not files[path] and not files[itemDir] and writes==0)
+  src={[1]=apatite,[3]=iron,n=3}
+  expect("不完整","scan")
+  src={apatite,iron,phosphorus,n=5}
+  expect("不完整","scan")
+  assert(not files[path] and not files[itemDir] and writes==0)
+  local read=me.getItemsInNetwork
+  me.getItemsInNetwork=function()return nil,"offline" end
+  expect("offline","scan")
+  me.getItemsInNetwork=read
+  assert(calls==0 and not files[path] and not files[itemDir])
+  src,direct,scans={},{},0
+  output(_VERSION,"PASS full scan vs partial iterator, omission, sparse array, offline, legacy plan")
+end
 ok("check")
 devices.x="me_interface" expect("只连接","scan") devices.x=nil
 for i=1,15000 do
@@ -87,12 +171,12 @@ parts={[63]={name="test:old",damage=7}}
 confirm="q" ok("run") confirm=""
 assert(writes==0 and parts[63])
 fault=33 expect("power off","run") fault=0
-assert(writes==32 and not files["/home/cell8-item/1.done"])
+assert(writes==32 and not files[itemDir.."/1.done"])
 suppress=40 expect("回读不符","run") suppress=0
-assert(not files["/home/cell8-item/1.done"])
+assert(not files[itemDir.."/1.done"])
 for g=1,8 do
  if g<8 then expect("已完成的第","run") else ok("run") end
- assert(files["/home/cell8-item/"..g..".done"])
+ assert(files[itemDir.."/"..g..".done"])
  ok("verify",tostring(g))
  for j=1,63 do
    local i=(g-1)*63+j
@@ -123,7 +207,7 @@ local function remote(a)
 end
 local hostA,hostB="86cd05a4-cf7d-49f4-be9e-143e88fc2325","dd38d495-7cf2-4e0a-98e3-d60f817ee84b"
 devices[hostA]="fluid_storagebus" devices[hostB]="fluid_storagebus" devices.c="me_storagebus"
-c.methods=function(a)return a=="m" and {allItems=false,getFluidsInNetwork=false} or {}end
+c.methods=function(a)return a=="m" and {allItems=false,getItemsInNetwork=false,getItemInNetwork=false,getFluidsInNetwork=false} or {}end
 c.proxy=function(a)
  if a=="w" then return w elseif a=="m" then return me elseif a=="c" then error("touched item bus") end
  return remote(a==hostA and "a" or "b")
@@ -190,6 +274,6 @@ for _,size in ipairs{80,160}do
  for i=1,504 do src[i]={name="gregtech:gt.metaitem.01",damage=i,label="示例材料 "..i,size=1234567890-i}end
  queue={"扫描 AE",function()snap("item")return "写入第" end,"确认替换","退出"}
  ok()
- assert(#queue==0 and files["/home/cell8-item/1.done"] and parts[63].damage==63)
+ assert(#queue==0 and files[itemDir.."/1.done"] and parts[63].damage==63)
 end
 output(_VERSION,"PASS UI actions, confirmation, cancel, item and fluid, 80x25 + 160x50")

@@ -2,23 +2,31 @@
 
 适用于 GTNH 2.9.2 的 OpenComputers / OpenOS。一次读取 AE 库存，按数量排序并保存名单。物品最多分给 8 片元件，每片 63 种。流体按每台 TFFT 25 种分组，通过 ME 流体存储总线写入过滤标记。
 
-## 用因特网卡安装
+## 首次安装或从 v2 升级
 
-在 OpenOS 终端逐行执行。游戏内只需要一个 Lua 文件。
-
-```sh
-cd /home
-wget https://raw.githubusercontent.com/swordtime/gtnh-cell8/main/cell8.lua cell8.lua
-cell8
-```
-
-如果已安装旧版，先退出程序。确认不需要保留对旧脚本的个人修改后，可以在 `/home` 下运行以下命令更新。已有的名单和进度目录会保留。
+退出 Cell8，在 OpenOS 终端粘贴这一整行。电脑需要因特网卡，服务器需要允许访问 GitHub Raw。
 
 ```sh
-wget -f https://raw.githubusercontent.com/swordtime/gtnh-cell8/main/cell8.lua cell8.lua
+wget -f https://raw.githubusercontent.com/swordtime/gtnh-cell8/main/cell8.lua /tmp/c8setup.lua && /tmp/c8setup install
 ```
 
-服务器需要允许 OC 发出 HTTPS 请求并能访问 GitHub Raw。也可以在电脑上[下载脚本](https://raw.githubusercontent.com/swordtime/gtnh-cell8/main/cell8.lua)，拖入游戏中打开的 OC 屏幕。
+程序装到 `/home/cell8.lua`。旧脚本有变化时自动备份到 `/home/cell8.lua.bak`，重名时依次加 `.1`、`.2`。看到安装成功后输入 `/home/cell8` 启动。无法联网时可以[下载脚本](https://raw.githubusercontent.com/swordtime/gtnh-cell8/main/cell8.lua)，备份原文件后手动放到 `/home`。
+
+## 以后更新
+
+在 `/home` 下执行以下命令即可更新到本仓库 main 分支的版本。
+
+```sh
+cell8 update
+```
+
+在其他目录可以输入 `/home/cell8 update`。用 `cell8 version` 查看版本。更新程序会检查版本、结束标记、Lua 语法和写入内容，保留已有名单和进度。
+
+## v3 全表扫描
+
+- 物品扫描一次读取整张 ME 物品表，抽查铁锭和 23 种 GT 粉末。样本连续两次单查有货却在全表缺失时，停止保存。大网络推荐创造内存。
+- 用 `cell8 audit` 只读预览实时前十名。用 `cell8` 打开界面，点「扫描 AE 库存」生成名单。
+- v3 沿用全表试用版的 `/home/cell8full-item`。保留 v2 的 `/home/cell8-item`，不沿用可能漏项的旧排名和完成记录。原有 TFFT 和流体元件进度不变。
 
 ## 第一次使用
 
