@@ -272,7 +272,7 @@ local function remote(a)
   setStorageConfiguration=function(s,i,r)
     if i==fault then error("MFU lost") end
     assert(i>=1 and i<=63)
-    if r then assert(r.amount==1 and i<=25)end
+    if r then assert(r.amount==1 and i<=25 and r.name~="water")end
     if i~=suppress then stores[a][s][i]=r end
     return true
   end}
@@ -290,17 +290,64 @@ local function seed()
  for i=1,53 do src[i]={name=ids[i] or "fluid"..i,label=names[i],amount=math.floor(9876543210000/i)}end
  src[54]={name="tagged",hasTag=true,amount=999999999999}
  src[55]=src[2]
+ src[56]={name="water",label="Water",amount=4503702970707795}
  for _,device in pairs(stores) do for _,p in pairs(device)do
    for i=1,63 do p[i]={name="old"..i}end
  end end
 end
-seed()
-ok("fluid","scan")
-src={}
 local function chooseBus(n)
  local answers={tostring(n),"",""}
  io.read=function()return table.remove(answers,1)end
 end
+local function legacyWater(n)
+ local dir="/home/cell8-tfft"
+ local t={"CELL8v1\ttfft\t"..me.address.."\t"..n.."\t0"}
+ for i=1,n do
+   local id=({"water","oxygen","saltwater","ic2distilledwater"})[i] or "liquid"..i
+   t[#t+1]=table.concat({i,1000-i,id,0,"",id},"\t")
+ end
+ local payload=table.concat(t,"\n").."\n"
+ local sum=1
+ for i=1,#payload do sum=(sum*31+payload:byte(i))%2147483647 end
+ files={[dir]=true,[dir.."/plan.tsv"]=payload.."END\t"..sum.."\n"}
+ return dir,tostring(sum)
+end
+do
+ local saved=files
+ local dir,token=legacyWater(463)
+ local old=files[dir.."/plan.tsv"]
+ expect("462 种，19 组","fluid","list","1")
+ assert(files[dir.."/plan.tsv"]==old)
+ cap=27
+ chooseBus(1) ok("fluid","run")
+ assert(stores.a[2][1].name=="oxygen" and stores.a[2][2].name=="saltwater")
+ assert(stores.a[2][3].name=="ic2distilledwater" and stores.a[2][25].name=="liquid26")
+ ok("fluid","verify","1","1")
+ expect("liquid27","fluid","list","2")
+ dir,token=legacyWater(26)
+ expect("25 种，1 组","fluid","list","1")
+ files[dir.."/2.start"]=token.."-2@"..hostB.."/0"
+ files[dir.."/2.done"]=files[dir.."/2.start"]
+ expect("liquid26","fluid","list","2")
+ chooseBus(1) expect("普通水","fluid","run")
+ assert(not files[dir.."/1.start"])
+ files={} src={{name="water",amount=1000}}
+ expect("普通水","fluid","scan")
+ assert(not files[dir])
+ src[2]={name="heavywater",amount=800,label="Water"}
+ src[3]={name="saltwater",amount=600}
+ ok("fluidcell","scan")
+ local cell=files["/home/cell8-fluid/plan.tsv"]
+ assert(not cell:find("\twater\t",1,true) and cell:find("\theavywater\t",1,true) and cell:find("\tsaltwater\t",1,true))
+ files={} src={{name="water",damage=0,size=99}}
+ ok("scan")
+ assert(files[path]:find("\twater\t",1,true))
+ files=saved src={} cap=18
+ output(_VERSION,"PASS water exclusion, 463 -> 462, existing progress, group boundaries, other fluids and items")
+end
+seed()
+ok("fluid","scan")
+src={}
 chooseBus(1) expect("容量卡","fluid","run") assert(stores.a[2][1].name=="old1")
 cap=27 fault=13 chooseBus(1) expect("MFU lost","fluid","run")
 assert(not files["/home/cell8-tfft/1.done"])
@@ -336,6 +383,14 @@ for _,size in ipairs{80,160}do
  files={} src={} seed()
  width,height=size,size==80 and 25 or 50
  init(width,height)
+ legacyWater(463)
+ queue={function()
+   click("462 种") click("oxygen") click("saltwater") click("ic2distilledwater")
+   snap("waterless") return "退出"
+ end}
+ ok("fluid")
+ assert(#queue==0)
+ files={}
  queue={function() snap("start") return "TFFT 流体" end,"扫描 AE","选择目标",function()snap("devices")return "北面" end,
  function()snap("tfft")return "写入第" end,function()snap("confirm")return "取消" end,
  "写入第",function()assert(stores.a[2][1].name=="old1") return "确认替换" end,function()assert(stores.a[2][1].name=="molten.iron")return "选择目标" end,

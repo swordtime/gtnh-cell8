@@ -1,4 +1,4 @@
-local VERSION="3.0.1" -- Cell8 | GTNH 2.9.2, OpenOS
+local VERSION="3.0.2" -- Cell8 | GTNH 2.9.2, OpenOS
 local component, fs = require("component"), require("filesystem")
 local args = {...}
 local kind, fluid, bus, slots, limit, root, plan, prefix
@@ -176,12 +176,16 @@ local function recover(me,checks,present,offer)
   return direct
 end
 
+local function excluded(s)
+  return fluid and s.name=="water"
+end
 -- AE returns totals per type. Repeated observations are not extra inventory.
 local function sample(me)
   local top, seen = {}, {}
   local count, skipped, repeats, positive = 0, 0, 0, 0
   local present,extra,direct={},0,0
   local supplement=false
+  local water=false
   local function offer(s)
     if not supplement then
       count = count + 1
@@ -191,6 +195,7 @@ local function sample(me)
     assert(n, "库存数量缺失，已中止。")
     if n <= 0 then return end
     if not supplement then positive=positive+1 end
+    if excluded(s) then water=true return end
     local r = identify(s)
     if not r then
       if not supplement then
@@ -240,7 +245,8 @@ local function sample(me)
     if extra>0 then say("补回 %d 种，其中单查 %d 种。请核对排名。",extra,direct) end
   end
   say("扫描 %d 条，跳过 %d 条无法还原的 NBT，候选重复 %d 次。",count,skipped,repeats)
-  assert(#top > 0, "没有可写的正库存，未保存。")
+  if water then say("已排除普通水 (water)") end
+  assert(#top > 0, water and "排除普通水后没有可写流体，未保存。" or "没有可写的正库存，未保存。")
   return top, skipped, count, positive, extra, direct
 end
 
@@ -367,7 +373,6 @@ local function loadPlan()
   end
   assert(f:read()=="END\t"..tostring(sum) and f:read()==nil, "名单校验失败，禁止写入")
   f:close()
-  say("ME %s / %d 种，%d 组，跳过 NBT %s 条",addr:sub(1,8),n,math.ceil(n/slots),skip)
   return rows, tostring(sum),addr,tonumber(skip)
 end
 local function readMark(path)
@@ -383,14 +388,40 @@ local function commit(path,token)
   assert(not fs.exists(path) and fs.rename(tmp,path),"进度写入失败，请保留当前设备")
   assert(readMark(path)==token,"进度校验失败")
 end
+-- Filter a validated, untouched legacy plan in memory. The derived token
+-- distinguishes its new group boundaries from pre-update progress.
+local function withoutWater(rows,token)
+  if not fluid then return token end
+  for i,r in ipairs(rows) do
+    if excluded(r) then
+      if #rows==1 then return token,"旧名单只有普通水，请归档后重扫" end
+      local filtered=token.."w"
+      for g=1,math.ceil(#rows/slots) do
+        local path=root.."/"..g
+        local mark=readMark(path..".start") or readMark(path..".done")
+        if mark and not mark:match("^"..filtered.."%-") then
+          return token,"旧批次已有进度，保留原分组。含普通水的组禁止写入"
+        end
+        assert(not mark or g<=math.ceil((#rows-1)/slots),"进度与名单不符")
+      end
+      table.remove(rows,i)
+      return filtered
+    end
+  end
+  return token
+end
 local function loadBatch()
   if not fs.exists(plan) then
     assert(not fs.exists(root),"批次目录缺少名单，请检查 "..root)
     return
   end
   local rows,token,addr,skip=loadPlan()
+  local warning
+  token,warning=withoutWater(rows,token)
   local b={rows=rows,token=token,addr=addr,skip=skip,total=math.ceil(#rows/slots),
-    done=0,groups={},bound={}}
+    done=0,groups={},bound={},warning=warning}
+  say("ME %s / %d 种，%d 组，跳过 NBT %s 条",addr:sub(1,8),#rows,b.total,skip)
+  if warning then say("%s",warning) end
   for g=1,b.total do
     local path=root.."/"..g
     local id=token.."-"..g
@@ -406,6 +437,11 @@ local function loadBatch()
     local offset=(g-1)*slots
     b.groups[g]={path=path,id=id,start=start,done=done,target=target,offset=offset,
       count=math.min(slots,#rows-offset)}
+    if warning then
+      for j=1,b.groups[g].count do
+        if excluded(rows[offset+j]) then b.groups[g].water=true end
+      end
+    end
     if done then b.done=b.done+1 elseif not b.next then b.next=g end
   end
   return b
@@ -471,6 +507,7 @@ local function verify(b,g,d)
 end
 local function prepare(b,g,d)
   local info=assert(b.groups[g],"组号错误")
+  assert(not info.water,"该组含普通水，禁止写入。请归档后重新扫描")
   assert(d,"请先选择目标")
   assert(not info.done,"本组已完成，请用核对功能")
   assert(not info.target or info.target==d.id,"中断后请接回本组原总线")
@@ -652,10 +689,12 @@ local function gui()
     for _,v in ipairs(list) do if v.id==prev then d=v end end
     b=loadBatch()
     focus(b and (b.next or 1) or 1)
-    if #list==0 then status(bus and "未找到流体存储总线，请检查 MFU 后刷新" or "未找到元件工作台，请检查连接后刷新",amber)
+    if b and b.warning then status(b.warning,amber)
+    elseif #list==0 then status(bus and "未找到流体存储总线，请检查 MFU 后刷新" or "未找到元件工作台，请检查连接后刷新",amber)
     elseif b and b.skip>0 then status("已跳过 "..b.skip.." 条无法还原的 NBT",amber)
+    elseif fluid then status(b and "普通水不参与分组。名单已固定。" or "普通水不参与分组。扫描只读取 AE 库存。")
     else status(b and "名单已固定。换设备不会重新排名。" or
-      (fluid and "扫描只读取 AE 库存，写入前可预览名单。" or "物品全表扫描 · 独立名单，保留旧版进度。")) end
+      "物品全表扫描 · 独立名单，保留旧版进度。") end
   end
   local function change(k)
     if k~=kind then mode(k) refresh(false) end
@@ -668,7 +707,10 @@ local function gui()
   local function startScan()
     b=scan()
     focus(1)
-    if b.extra>0 then
+    if fluid then
+      status(("普通水不参与分组  正库存 %d 条  已保存 %d 种  跳过 NBT %d 条"):format(
+        b.positive,#b.rows,b.skip),b.skip>0 and amber or ok)
+    elseif b.extra>0 then
       status(("已保存 %d 种  补回 %d（单查 %d） 跳过 %d  请核对排名"):format(
         #b.rows,b.extra,b.direct,b.skip),amber)
     else
@@ -692,7 +734,7 @@ local function gui()
     status("第 "..last.." 组已核对 63 格。"..(not b.next and "全部完成。" or bus and "请选择下一条总线。" or "可以换下一片。"),ok)
   end
   local function archive()
-    for _,v in ipairs(b.groups) do assert(not v.start or v.done,"有未完成的写入，请先完成这一组") end
+    for _,v in ipairs(b.groups) do assert(not v.start or v.done or v.water,"有未完成的写入，请先完成这一组") end
     modal="archive"
   end
   local function confirmArchive()
@@ -798,7 +840,9 @@ local function gui()
         if not d then choose() return end
         verify(b,g,d) status("第 "..g.." 组全部 63 格一致",ok)
       end)
-      if not b.groups[g].done then
+      if b.groups[g].water and not b.groups[g].done then
+        button(W-19,H-2,19,3,"含水，需归档",nil,panel,amber)
+      elseif not b.groups[g].done then
         button(W-19,H-2,19,3,"写入第 "..g.." 组",preview,active,blue)
       else button(W-19,H-2,19,3,"已完成",nil,panel,ok) end
     end
@@ -812,7 +856,8 @@ local function gui()
     if modal=="archive" then
       line(1,"归档当前名单",blue)
       line(4,"名单和进度移入旧批次目录。已写好的标记不变。")
-      line(6,"新批次独立排名，可能与旧批次重复。",amber)
+      line(6,b.warning and "归档不会修复中断的写入，请核对旧设备标记。" or
+        "新批次独立排名，可能与旧批次重复。",amber)
       button(x+width-24,y+10,21,3,"确认归档",confirmArchive,active,blue)
     else
       line(1,"第 "..g.." 组   /   "..d.title,blue)
@@ -888,5 +933,5 @@ local function gui()
 end
 local success,reason=pcall(cmd=="gui" and gui or cli)
 if not success then print("停止 / "..tostring(reason)) end
--- END Cell8 3.0.1
+-- END Cell8 3.0.2
 
